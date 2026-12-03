@@ -45,6 +45,10 @@ def main(argv=None):
             and not os.environ.get("SYSMON_NATIVE")):
         os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
     os.environ.setdefault("QT_FONT_DPI", "96")  # tamanhos de fonte em px reais, iguais nos dois sistemas
+    if sys.platform == "win32":
+        # No Windows o card parecia pequeno: amplia tudo (janela, fontes, gráficos, cliques) em 10%.
+        # Ajustável pela variável SYSMON_SCALE (ex.: 1.25); no Linux a escala continua 1.0.
+        os.environ.setdefault("QT_SCALE_FACTOR", os.environ.get("SYSMON_SCALE", "1.10"))
 
     from .app import run
     return run(start_hidden=args.hidden or cmd in ("hide", "advanced"), first_cmd=cmd, hotkey=args.hotkey)

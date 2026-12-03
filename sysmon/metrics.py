@@ -269,6 +269,16 @@ class Collector:
         self._seeded = False
         self._procs_at = 0.0
         self._tot_last = None  # Windows: contadores totais de disco
+        self._win_procs = None  # Windows: leitor rápido de processos (None = usa psutil)
+        self._win_prev = {}  # pid -> tempo de CPU (s) na leitura anterior
+        self._win_prev_t = 0.0
+        if IS_WIN:
+            try:
+                from .winprocs import WinProcs
+                self._win_procs = WinProcs()
+                self._win_procs.read()
+            except Exception:  # noqa: BLE001 - qualquer falha cai no psutil (mais lento)
+                self._win_procs = None
 
         psutil.cpu_percent(percpu=True)
         self._net = _net_bytes()
@@ -276,7 +286,8 @@ class Collector:
         for d in self.disks:
             d.io(counters, 1)
         self._t = time.monotonic()
-        self._prime_procs()
+        if not self._win_procs:
+            self._prime_procs()
 
     def _prime_procs(self):
         for p in psutil.process_iter():
@@ -297,6 +308,14 @@ class Collector:
         return max(now[0] - last[0], 0) / dt, max(now[1] - last[1], 0) / dt
 
     def sample(self, with_procs=False):
+        """Coleta e aplica de uma vez (na mesma thread). A interface usa collect() numa thread
+        separada e apply() na principal, para a coleta nunca travar a janela."""
+        self.apply(self.collect(with_procs))
+        return self.cur
+
+    def collect(self, with_procs=False, force_procs=False):
+        """Lê o sistema e devolve um 'retrato' (dict). Pode rodar fora da thread da interface,
+        mas só uma coleta por vez. Não mexe em self.cur, self.h nem self.procs."""
         now = time.monotonic()
         dt = max(now - self._t, 1e-3)
         self._t = now
@@ -335,7 +354,7 @@ class Collector:
         except (OSError, AttributeError):
             load = 0.0
 
-        self.cur = {
+        cur = {
             "cpu": cpu,
             "cores": cores,
             "freq": freq.current if freq else 0,
@@ -357,21 +376,53 @@ class Collector:
             "disks": disks,
             "gpu": gpu,
         }
-        for k, v in (("cpu", cpu), ("gpu", gpu["util"] if gpu else 0), ("ram", vm.percent),
-                     ("rx", rx_s), ("tx", tx_s), ("rd", rd_s), ("wr", wr_s)):
+
+        # Processos: só no modo avançado. A leitura rápida do Windows é barata (1 s); a do psutil, não (2 s)
+        procs = None
+        every = 0.9 if self._win_procs else 2
+        if with_procs and (force_procs or now - self._procs_at >= every):
+            self._procs_at = now
+            procs = self._top_procs()
+        return {"cur": cur, "procs": procs}
+
+    def apply(self, snap):
+        """Publica o retrato coletado. Deve rodar na thread da interface (única que lê cur/h/procs)."""
+        cur = self.cur = snap["cur"]
+        gpu = cur["gpu"]
+        for k, v in (("cpu", cur["cpu"]), ("gpu", gpu["util"] if gpu else 0), ("ram", cur["ram"]),
+                     ("rx", cur["rx"]), ("tx", cur["tx"]), ("rd", cur["rd"]), ("wr", cur["wr"])):
             if not self._seeded and k in ("cpu", "gpu", "ram"):
                 self.h[k].extend([v] * HISTORY)  # evita o "degrau" a partir do zero no início
             else:
                 self.h[k].append(v)
         self._seeded = True
+        if snap["procs"] is not None:
+            self.procs = snap["procs"]
 
-        # Processos são mais caros de ler: só no modo avançado e a cada 2 s
-        if with_procs and now - self._procs_at >= 2:
-            self._procs_at = now
-            self.procs = self._top_procs()
-        return self.cur
+    def _top_procs_win(self, n=3):
+        """Windows: uma chamada de sistema para todos os processos; % de CPU pela variação do tempo."""
+        now = self._t
+        cur = self._win_procs.read()
+        gap = now - self._win_prev_t
+        # Sem leitura anterior recente (ex.: modo avançado ficou fechado), o delta seria enganoso
+        dt = max(gap, 1e-3) if (self._win_prev_t and gap < 5) else None
+        prev, self._win_prev, self._win_prev_t = self._win_prev, {pid: v[1] for pid, v in cur.items()}, now
+        ncpu = self.threads or 1
+        rows = []
+        for pid, (name, cpu_s, rss) in cur.items():
+            before = prev.get(pid)
+            pct = max(cpu_s - before, 0) / dt / ncpu * 100 if (before is not None and dt) else 0.0
+            rows.append((pct, rss, name))
+        rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+        return rows[:n]
 
     def _top_procs(self, n=3):
+        if self._win_procs:
+            try:
+                return self._top_procs_win(n)
+            except Exception:  # noqa: BLE001
+                self._win_procs = None
+                self._prime_procs()
         ncpu = self.threads or 1
         rows = []
         for p in psutil.process_iter(["name", "memory_info"]):

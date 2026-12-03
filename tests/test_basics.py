@@ -112,3 +112,53 @@ def test_autostart_command_uses_appimage_path(monkeypatch):
     assert autostart._command() == ["/home/x/Apps/sysmon-x86_64.AppImage"]
     monkeypatch.delenv("APPIMAGE")
     assert autostart._command()[-1].endswith("sysmon.py")
+
+
+def test_collect_does_not_touch_state_until_apply():
+    from sysmon.metrics import Collector
+    c = Collector()
+    snap = c.collect(with_procs=True, force_procs=True)
+    assert c.cur == {} and c.procs == []  # collect() só lê; quem publica é apply()
+    c.apply(snap)
+    assert c.cur["ram_total"] > 0 and len(c.procs) == 3
+    assert len(c.h["cpu"]) == 60
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="só no Windows")
+def test_winprocs_matches_psutil():
+    import psutil
+    from sysmon.winprocs import WinProcs
+    procs = WinProcs().read()
+    me = psutil.Process()
+    name, cpu_s, rss = procs[me.pid]
+    assert name.lower().startswith("python")
+    assert abs(rss - me.memory_info().rss) < 20 * 1024 * 1024
+    assert cpu_s >= 0 and 0 not in procs
+
+
+def test_shortcut_labels():
+    from sysmon.shortcut import keys_from_gtk, keys_from_spec
+    assert keys_from_spec("ctrl+pageup") == ["Ctrl", "Page Up"]
+    assert keys_from_spec("Ctrl+Alt+m") == ["Ctrl", "Alt", "M"]
+    assert keys_from_spec("win+f9") == ["Win", "F9"]
+    assert keys_from_gtk("<Primary>Page_Up") == ["Ctrl", "Page Up"]
+    assert keys_from_gtk("<Super>m") == ["Super", "M"]
+    assert keys_from_gtk("<Primary><Alt>F5") == ["Ctrl", "Alt", "F5"]
+    assert keys_from_gtk("") == []
+
+
+def test_render_shows_shortcut_only_in_advanced():
+    from PySide6.QtWidgets import QApplication
+    from sysmon.metrics import Collector
+    from sysmon.ui import MonitorWindow
+    app = QApplication.instance() or QApplication([])
+    c = Collector()
+    c.sample()
+    w = MonitorWindow(c)
+    w.advanced = False
+    short_h = w._measure()[1]
+    w.advanced = True
+    base = w._measure()[1]
+    w.set_shortcut(["Ctrl", "Page Up"])  # com ou sem atalho, a altura é a mesma
+    assert w._measure()[1] == base > short_h
+    assert app is not None

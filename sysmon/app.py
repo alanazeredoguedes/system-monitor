@@ -2,18 +2,20 @@
 
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import QObject, QRectF, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtNetwork import QHostAddress, QTcpServer
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from . import ipc
+from . import ipc, shortcut
 from .log import log
 from .metrics import Collector
 from .ui import MonitorWindow
 
 IS_WIN = sys.platform == "win32"
+WIN_MENU_FONT_PT = 12  # menu da bandeja no Windows (a fonte padrão fica pequena com QT_FONT_DPI=96)
 
 
 def make_icon():
@@ -42,6 +44,8 @@ def make_icon():
 
 
 class Controller(QObject):
+    _sampled = Signal(object)  # emitido pela thread de coleta; entregue na thread da interface
+
     def __init__(self, app, server):
         super().__init__()
         self.app = app
@@ -51,11 +55,21 @@ class Controller(QObject):
         self.win = MonitorWindow(self.collector)
         self.win.setWindowIcon(app.windowIcon())
         self.win.quit_requested.connect(app.quit)
+        self.win.refresh_requested.connect(lambda: self._request(force=True))
+
+        # A coleta (psutil, NVML, disco) roda numa thread própria para nunca travar a janela
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sysmon-coleta")
+        self._busy = False
+        self._force_next = False
+        self._sampled.connect(self._on_sampled)
 
         self.timer = QTimer(self, interval=1000)
         self.timer.timeout.connect(self._tick)
         self.timer.start()
         server.newConnection.connect(self._on_connection)
+
+        if not IS_WIN:  # no Windows o atalho é definido em setup_hotkey; no Linux vem do GNOME
+            self.win.set_shortcut(shortcut.linux_keys())
 
         self.tray = None
         if not os.environ.get("SYSMON_NO_TRAY"):
@@ -69,13 +83,22 @@ class Controller(QObject):
         self.tray = QSystemTrayIcon(self.app.windowIcon(), self)
         self.tray.setToolTip("Monitor do Sistema")
         menu = QMenu()
+        if IS_WIN:
+            menu.setFont(QFont("Segoe UI", WIN_MENU_FONT_PT))  # só a fonte: mantém o estilo nativo do Windows 11
         for label, slot in (("Mostrar / ocultar", self.win.toggle), ("Ver avançado", self.win.toggle_advanced)):
             act = QAction(label, menu)
             act.triggered.connect(slot)
             menu.addAction(act)
+            if slot == self.win.toggle_advanced:
+                adv_act = act
         auto = QAction("Iniciar com o sistema", menu, checkable=True)
         auto.toggled.connect(lambda on: self.win.set_autostart(on) if on != self.win.autostart_on else None)
-        menu.aboutToShow.connect(lambda: auto.setChecked(self.win._autostart_state()))
+
+        def refresh_menu():  # o texto acompanha o modo atual, igual ao botão do card
+            auto.setChecked(self.win._autostart_state())
+            adv_act.setText("Ver menos" if self.win.advanced else "Ver avançado")
+
+        menu.aboutToShow.connect(refresh_menu)
         menu.addAction(auto)
         menu.addSeparator()
         quit_act = QAction("Sair", menu)
@@ -97,12 +120,14 @@ class Controller(QObject):
         except ValueError as e:
             self._hotkey_problem(f"Atalho inválido ({e}).")
             return
+        self.win.set_shortcut(shortcut.keys_from_spec(spec))
         self.hotkey.triggered.connect(self.win.toggle)
         self.hotkey.failed.connect(self._hotkey_problem)
         self.hotkey.start()
 
     def _hotkey_problem(self, text):
         log(text)
+        self.win.set_shortcut([])  # não está ativo: o card não deve mostrar um atalho que não funciona
         if self.tray:
             self.tray.showMessage("Monitor do Sistema", text, QSystemTrayIcon.MessageIcon.Warning, 8000)
 
@@ -133,11 +158,39 @@ class Controller(QObject):
             self.handle(line)
 
     def _tick(self):
-        visible = self.win.isVisible()
-        self.collector.sample(with_procs=self.win.advanced and visible)
-        self.win.tick()
+        self._request()
+
+    def _request(self, force=False):
+        """Pede uma coleta em segundo plano. Se uma já está rodando, não empilha: só lembra do pedido."""
+        if self._busy:
+            self._force_next = self._force_next or force
+            return
+        with_procs = self.win.advanced and self.win.isVisible()
+        force, self._force_next = force or self._force_next, False
+        self._busy = True
+        self._pool.submit(self._work, with_procs, force)
+
+    def _work(self, with_procs, force):  # roda na thread de coleta
+        try:
+            snap = self.collector.collect(with_procs, force)
+        except Exception as e:  # noqa: BLE001 - uma coleta ruim não pode derrubar o ciclo
+            log(f"coleta falhou: {e!r}")
+            snap = None
+        try:
+            self._sampled.emit(snap)
+        except RuntimeError:  # o aplicativo já está encerrando
+            pass
+
+    def _on_sampled(self, snap):  # roda na thread da interface
+        self._busy = False
+        if snap is not None:
+            self.collector.apply(snap)
+            self.win.tick()
+        if self._force_next:
+            self._request()
 
     def shutdown(self):
+        self._pool.shutdown(wait=False, cancel_futures=True)
         if self.hotkey:
             self.hotkey.stop()
         self.win._save_cfg()

@@ -223,6 +223,7 @@ def _x11_tweak_window(win_id):
 # ------------------------------------------------------------------ janela
 class MonitorWindow(QWidget):
     quit_requested = Signal()
+    refresh_requested = Signal()  # pede uma coleta imediata (feita em segundo plano pelo Controller)
 
     # Tile: linha 1 = rótulo (esq.) + detalhe (dir.); linha 2 = valor (esq.) + gráfico (dir.)
     # O modo curto é enxuto; no avançado há espaço, então tudo fica maior e mais legível.
@@ -247,6 +248,7 @@ class MonitorWindow(QWidget):
         self._compact_pos = self._expanded_pos = None
         self._size_cache = {}
         self.autostart_on = self._autostart_state()
+        self.shortcut_keys = []  # teclas do atalho de mostrar/esconder, só para exibir (ex.: ["Ctrl", "Page Up"])
 
         self.setWindowTitle("Monitor do Sistema")
         # Sem borda, sempre no topo, fora da barra de tarefas e sem roubar o foco
@@ -285,6 +287,10 @@ class MonitorWindow(QWidget):
 
     def _on_some_monitor(self, x, y):
         return any(s.geometry().contains(int(x) + 40, int(y) + 40) for s in QGuiApplication.screens())
+
+    def set_shortcut(self, keys):
+        self.shortcut_keys = list(keys)
+        self.update()
 
     # ----------------------------------------------------------- início automático
     @staticmethod
@@ -396,7 +402,7 @@ class MonitorWindow(QWidget):
 
     def toggle_advanced(self):
         self.advanced = not self.advanced
-        self.c.sample(with_procs=self.advanced)
+        self.refresh_requested.emit()  # os processos chegam em segundo plano; a janela não espera
         if self.advanced:
             # Lembra onde o modo curto estava para voltar exatamente para lá ao recolher
             self._compact_pos = (self.x(), self.y())
@@ -709,15 +715,45 @@ class MonitorWindow(QWidget):
                  f"↓ {fmt_bytes(cur['rx_total'])}  ↑ {fmt_bytes(cur['tx_total'])}")
         return y + ph
 
+    def _shortcut_cell(self, p, x, y, w, h):
+        """Informativo (não clicável): rótulo + teclas desenhadas como botões, centralizados na célula.
+        Usa o rótulo longo quando cabe; senão, o curto."""
+        keys = self.shortcut_keys
+        if not keys:
+            text(p, "Atalho de mostrar/esconder: nenhum ativo", x, y + 5.5, 11.5, DIM, 500, align="c", width=w)
+            return
+        cap_pad, cap_gap, cap_h = 7, 11, 18
+        caps = [_text_w(k, 10.5, 600) + cap_pad * 2 for k in keys]
+        caps_w = sum(caps) + cap_gap * (len(keys) - 1)
+        label = SHORTCUT_LABEL
+        if _text_w(label, 11.5, 500) + 10 + caps_w + 16 > w:
+            label = SHORTCUT_LABEL_SHORT
+        label_w = _text_w(label, 11.5, 500) + 10
+        cx = x + (w - (label_w + caps_w)) / 2
+        text(p, label, cx, y + 5.5, 11.5, MUTED, 500)
+        cx += label_w
+        top = y + (h - cap_h) / 2
+        for i, (k, cw) in enumerate(zip(keys, caps)):
+            if i:
+                text(p, "+", cx - cap_gap, y + 6, 11, DIM, 500, align="c", width=cap_gap)
+            panel(p, cx, top, cw, cap_h, 5, (1, 1, 1, 0.09), (1, 1, 1, 0.14))
+            text(p, k, cx, top + 2.5, 10.5, TEXT, 600, align="c", width=cw)
+            cx += cw + cap_gap
+
     def _actions(self, p, x, y, w):
-        """Só no modo avançado: caixinha "Iniciar com o sistema" e botão "Sair"."""
+        """Só no modo avançado, numa linha: atalho (ocupa o espaço que sobra), "Iniciar com o sistema"
+        (só do tamanho do ícone + texto) e "Sair", os dois colados à direita."""
         h, qw, gap = 26, 70, 6
-        aw = w - qw - gap
-        for bx, bw, action in ((x, aw, "autostart"), (x + aw + gap, qw, "quit")):
+        aw = 10 + 12 + 8 + _text_w("Iniciar com o sistema", 11.5, 500) + 12  # caixinha + texto, sem folga
+        sw = w - aw - qw - gap * 2
+        ax, qx = x + sw + gap, x + sw + gap + aw + gap
+        panel(p, x, y, sw, h, 8)
+        self._shortcut_cell(p, x, y, sw, h)
+        for bx, bw, action in ((ax, aw, "autostart"), (qx, qw, "quit")):
             panel(p, bx, y, bw, h, 8, (1, 1, 1, 0.07 if self.hover == action else 0.035))
             self.hits.append((bx, y, bw, h, action))
         # caixinha
-        bx, by = x + 10, y + 7
+        bx, by = ax + 10, y + 7
         if self.autostart_on:
             fill_rr(p, bx, by, 12, 12, 3, C_GPU)
             pen = QPen(qc(BG), 1.8)
@@ -729,9 +765,9 @@ class MonitorWindow(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(qc(MUTED, 0.9), 1.3))
             p.drawPath(rpath(bx + 0.5, by + 0.5, 11, 11, 3))
-        text(p, "Iniciar com o sistema", x + 30, y + 5.5, 11.5,
+        text(p, "Iniciar com o sistema", ax + 30, y + 5.5, 11.5,
              TEXT if self.hover == "autostart" else MUTED, 500)
-        text(p, "Sair", x + aw + gap, y + 5.5, 11.5, HOT if self.hover == "quit" else MUTED, 500,
+        text(p, "Sair", qx, y + 5.5, 11.5, HOT if self.hover == "quit" else MUTED, 500,
              align="c", width=qw)
         return y + h
 
@@ -744,6 +780,14 @@ class MonitorWindow(QWidget):
         chevron(p, x + (w - 14 + tw) / 2 + 10, y + 13, self.advanced, col)
         self.hits.append((x, y, w, 26, "advanced"))
         return y + 26
+
+
+SHORTCUT_LABEL = "Atalho de mostrar/esconder"
+SHORTCUT_LABEL_SHORT = "Atalho"
+
+
+def _text_w(s, size, weight):
+    return _font(size, weight, 0)[1].horizontalAdvance(s)
 
 
 def _mount_label(mount):

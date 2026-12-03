@@ -28,7 +28,7 @@ CPU, placa de vídeo, memória, rede, disco e temperaturas, no **Linux** e no **
 - **Dois modos**, alternados pelo botão **Ver avançado / Ver menos**:
   - **Curto:** CPU, GPU, memória, rede e disco, cada um com o valor atual e um gráfico dos últimos 60 segundos.
   - **Avançado:** tudo do curto, mais temperaturas, uso de cada thread do processador, detalhes da placa de vídeo (VRAM, consumo, clock, ventoinha), cache e swap, uso de cada disco e os **3 processos** que mais consomem.
-- **Atalho global** para mostrar e esconder o card de qualquer lugar.
+- **Atalho global** para mostrar e esconder o card de qualquer lugar. O modo avançado mostra qual é o atalho em uso (no Linux, lido do atalho `sysmon --toggle` configurado no GNOME).
 - **Iniciar com o sistema:** uma caixinha no modo avançado liga ou desliga a abertura automática no login.
 - **Ícone na bandeja** com o mesmo menu (mostrar/ocultar, avançado, iniciar com o sistema, sair).
 - **Fácil de mover:** arraste com o mouse. O card lembra onde você deixou, em todas as áreas de trabalho.
