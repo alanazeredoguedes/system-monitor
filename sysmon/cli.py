@@ -16,6 +16,8 @@ def _parse(argv):
     g.add_argument("--advanced", action="store_true", help="alterna o modo avançado")
     g.add_argument("--quit", action="store_true", help="encerra o monitor")
     g.add_argument("--autostart", choices=("on", "off"), help="liga/desliga o início automático no login")
+    g.add_argument("--claude", choices=("on", "off"),
+                   help="liga/desliga a leitura do uso do plano do Claude Code (statusLine)")
     ap.add_argument("--hidden", action="store_true", help="inicia escondido")
     ap.add_argument("--hotkey", metavar="ATALHO", help="Windows: atalho global, ex.: ctrl+pageup (padrão)")
     return ap.parse_args(argv)
@@ -29,6 +31,15 @@ def main(argv=None):
         (autostart.enable if args.autostart == "on" else autostart.disable)()
         print("Início automático", "ligado." if args.autostart == "on" else "desligado.")
         return 0
+
+    if args.claude:
+        from . import claude_usage
+        state = claude_usage.enable() if args.claude == "on" else claude_usage.disable()
+        print({"on": "Uso do Claude Code: ligado (vale para as próximas respostas do Claude Code).",
+               "off": "Uso do Claude Code: desligado.",
+               "other": "O Claude Code já tem outra statusLine; nada foi alterado.",
+               "error": "Não consegui ler o settings.json do Claude Code; nada foi alterado."}[state])
+        return 0 if state in ("on", "off") else 1
 
     cmd = next((c for c in ipc.COMMANDS if getattr(args, c)), None)
     if cmd == "quit":

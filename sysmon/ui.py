@@ -5,6 +5,7 @@ import json
 import math
 import os
 import sys
+import time
 from functools import lru_cache
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
@@ -38,6 +39,10 @@ C_GPU = (0.20, 0.83, 0.60)
 C_RAM = (0.75, 0.52, 0.99)
 C_RX = (0.38, 0.65, 0.98)
 C_TX = (0.98, 0.57, 0.24)
+C_CLAUDE = (0.85, 0.47, 0.34)
+TILE_KEYS = ("cpu", "gpu", "ram", "net", "disk", "claude")
+DEFAULT_SHORT = ("cpu", "gpu", "ram", "net", "disk")
+CLAUDE_SHORT_H = 60  # no modo curto o card do Claude é um pouco mais alto: duas linhas legíveis
 
 IS_LINUX = sys.platform.startswith("linux")
 IS_WIN = sys.platform == "win32"
@@ -224,6 +229,7 @@ def _x11_tweak_window(win_id):
 class MonitorWindow(QWidget):
     quit_requested = Signal()
     refresh_requested = Signal()  # pede uma coleta imediata (feita em segundo plano pelo Controller)
+    claude_toggle_requested = Signal(bool)  # liga/desliga o statusLine do Claude Code
 
     # Tile: linha 1 = rótulo (esq.) + detalhe (dir.); linha 2 = valor (esq.) + gráfico (dir.)
     # O modo curto é enxuto; no avançado há espaço, então tudo fica maior e mais legível.
@@ -249,6 +255,15 @@ class MonitorWindow(QWidget):
         self._size_cache = {}
         self.autostart_on = self._autostart_state()
         self.shortcut_keys = []  # teclas do atalho de mostrar/esconder, só para exibir (ex.: ["Ctrl", "Page Up"])
+        self.claude = {}  # estado do uso do Claude Code (claude_usage.ClaudeUsage.read)
+        # Cards que aparecem no modo curto (escolhidos no avançado, pela caixinha que surge ao passar o mouse)
+        default = list(DEFAULT_SHORT) + (["claude"] if self.cfg.get("claude_short") else [])
+        saved = self.cfg.get("short_tiles", default)
+        self.short_tiles = {k for k in saved if k in TILE_KEYS} if isinstance(saved, list) else set(default)
+        self.short_tiles = self.short_tiles or set(DEFAULT_SHORT)
+        self.hover_tile = None  # card sob o mouse no modo avançado
+        self.tile_rects = []  # (x, y, w, h, chave) dos cards desenhados no modo avançado
+        self._cur_tile = None  # card sendo desenhado agora (para esconder o detalhe sob a caixinha)
 
         self.setWindowTitle("Monitor do Sistema")
         # Sem borda, sempre no topo, fora da barra de tarefas e sem roubar o foco
@@ -287,6 +302,37 @@ class MonitorWindow(QWidget):
 
     def _on_some_monitor(self, x, y):
         return any(s.geometry().contains(int(x) + 40, int(y) + 40) for s in QGuiApplication.screens())
+
+    def set_claude(self, state):
+        before = self._claude_key()
+        self.claude = state or {}
+        if self._claude_key() != before and self.isVisible():
+            self._apply_size()
+        self.update()
+
+    def _claude_installed(self):
+        return bool(self.claude.get("installed"))
+
+    def _claude_visible(self):
+        return self._claude_installed() and (self.advanced or "claude" in self.short_tiles)
+
+    def _claude_key(self):
+        return self._claude_installed(), self._claude_visible()
+
+    def toggle_short_tile(self, key):
+        """Marca/desmarca um card para o modo curto. Sempre fica pelo menos um."""
+        if key in self.short_tiles:
+            if len(self.short_tiles) == 1:
+                return
+            self.short_tiles.discard(key)
+        else:
+            self.short_tiles.add(key)
+        self.cfg["short_tiles"] = [k for k in TILE_KEYS if k in self.short_tiles]
+        self.cfg.pop("claude_short", None)  # substituído por short_tiles
+        if not self.advanced:
+            self._apply_size()
+        self._queue_save()
+        self.update()
 
     def set_shortcut(self, keys):
         self.shortcut_keys = list(keys)
@@ -341,14 +387,15 @@ class MonitorWindow(QWidget):
     # ----------------------------------------------------------- geometria
     def _measure(self):
         cur = self.c.cur
-        key = (self.advanced, len(cur.get("disks", ())), bool(cur.get("gpu")), bool(cur))
+        key = (self.advanced, len(cur.get("disks", ())), bool(cur.get("gpu")), bool(cur), self._claude_key(),
+               None if self.advanced else frozenset(self.short_tiles))
         if key not in self._size_cache:
-            hits, hover = self.hits, self.hover
+            hits, hover, rects = self.hits, self.hover, self.tile_rects
             img = QImage(1, 1, QImage.Format.Format_ARGB32)
             p = QPainter(img)
             self._size_cache[key] = self._layout(p, measure=True)
             p.end()
-            self.hits, self.hover = hits, hover
+            self.hits, self.hover, self.tile_rects = hits, hover, rects
         return self._size_cache[key]
 
     def _apply_size(self, target=None):
@@ -418,7 +465,7 @@ class MonitorWindow(QWidget):
 
     # ----------------------------------------------------------- eventos
     def _hit(self, ex, ey):
-        for x, y, w, h, action in self.hits:
+        for x, y, w, h, action in reversed(self.hits):  # o último desenhado fica por cima
             if x <= ex <= x + w and y <= ey <= y + h:
                 return action
         return None
@@ -436,6 +483,10 @@ class MonitorWindow(QWidget):
             self.set_autostart(not self.autostart_on)
         elif action == "quit":
             self.quit_requested.emit()
+        elif action and action.startswith("short:"):
+            self.toggle_short_tile(action[6:])
+        elif action in ("claude_enable", "claude_disable"):
+            self.claude_toggle_requested.emit(action == "claude_enable")
         else:
             handle = self.windowHandle()
             if handle:
@@ -450,8 +501,14 @@ class MonitorWindow(QWidget):
     def mouseMoveEvent(self, ev):
         pos = ev.position()
         self._set_hover(self._hit(pos.x(), pos.y()))
+        tile = next((k for x, y, w, h, k in self.tile_rects
+                     if x <= pos.x() <= x + w and y <= pos.y() <= y + h), None)
+        if tile != self.hover_tile:
+            self.hover_tile = tile
+            self.update()
 
     def leaveEvent(self, ev):
+        self.hover_tile = None
         self._set_hover(None)
 
     def tick(self):
@@ -467,6 +524,7 @@ class MonitorWindow(QWidget):
         p.fillRect(self.rect(), QColor(0, 0, 0, 0))
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         self.hits = []
+        self.tile_rects = []
         self._layout(p, measure=False)
         p.end()
 
@@ -531,12 +589,12 @@ class MonitorWindow(QWidget):
     def ts(self):
         return self.TILE_STYLE[self.advanced]
 
-    def _tile_frame(self, p, x, y, w, label, detail="", big=False):
+    def _tile_frame(self, p, x, y, w, label, detail="", big=False, h=None):
         """big=True: detalhe maior e mais claro (CPU, GPU e Memória, que têm espaço sobrando)."""
         t = self.ts
-        panel(p, x, y, w, t["h"], 10)
+        panel(p, x, y, w, h or t["h"], 10)
         lw = text(p, label, x + t["pad"], y + t["label_y"], t["label"], MUTED, 600, spacing=0.6)
-        if detail:
+        if detail and not (self.advanced and self.hover_tile == self._cur_tile):
             k = "detail_big" if big else "detail"
             text(p, detail, x + t["pad"], y + t[k + "_y"], t[k], t[k + "_color"],
                  align="r", width=w - 2 * t["pad"])
@@ -569,34 +627,132 @@ class MonitorWindow(QWidget):
         return y + t["h"]
 
     def _tiles(self, p, x, y, w):
-        cur, h = self.c.cur, self.c.h
-        if not cur:
+        """Os cards em ordem. No curto, só os marcados; no avançado, todos, com a caixinha no hover."""
+        if not self.c.cur:
             return y
-        temp = f" · {cur['cpu_temp']:.0f}°C" if cur.get("cpu_temp") else ""
-        y = self._pct_tile(p, x, y, w, "CPU", cur["cpu"], f"{br(cur['freq'] / 1000)} GHz{temp}",
-                           h["cpu"], C_CPU) + self.ts["gap"]
+        first = True
+        for key in TILE_KEYS:
+            if key == "claude" and not self._claude_installed():
+                continue
+            if not self.advanced and key not in self.short_tiles:
+                continue
+            if not first:
+                y += self.ts["gap"]
+            first = False
+            top, self._cur_tile = y, key
+            y = getattr(self, "_tile_" + key)(p, x, y, w)
+            if self.advanced:
+                self.tile_rects.append((x, top, w, y - top, key))
+                if self.hover_tile == key:
+                    self._short_check(p, x, top, w, key)
+        self._cur_tile = None
+        return y
 
+    def _short_check(self, p, x, y, w, key):
+        """Caixinha "no modo curto" no canto do card (só aparece com o mouse em cima, no avançado)."""
+        t = self.ts
+        on = key in self.short_tiles
+        act = "short:" + key
+        hov = self.hover == act
+        label = "no modo curto"
+        box, fs = 16, 13
+        tw = _text_w(label, fs, 600)
+        bw = box + 7 + tw
+        bx, by = x + w - t["pad"] - bw, y + t["label_y"] - 3
+        # fundo para destacar a caixinha sobre o card
+        panel(p, bx - 6, by - 4, bw + 12, box + 8, 7, (1, 1, 1, 0.10 if hov else 0.06), (1, 1, 1, 0.12))
+        _checkbox(p, bx, by, on, box)
+        text(p, label, bx + box + 7, by + (box - 17) / 2, fs, TEXT if hov else MUTED, 600)
+        self.hits.append((bx - 6, by - 4, bw + 12, box + 8, act))
+
+    def _tile_cpu(self, p, x, y, w):
+        cur, h = self.c.cur, self.c.h
+        temp = f" · {cur['cpu_temp']:.0f}°C" if cur.get("cpu_temp") else ""
+        return self._pct_tile(p, x, y, w, "CPU", cur["cpu"], f"{br(cur['freq'] / 1000)} GHz{temp}", h["cpu"], C_CPU)
+
+    def _tile_gpu(self, p, x, y, w):
+        cur, h = self.c.cur, self.c.h
         g = cur.get("gpu")
         if g:
             # No curto, o rótulo "GPU" já dá o contexto: mostra só os GB de VRAM
             vram = ("VRAM " if self.advanced else "") + f"{gb(g['mem_used'])}/{gb(g['mem_total'])} GB"
-            y = self._pct_tile(p, x, y, w, "GPU", g["util"], vram, h["gpu"], C_GPU) + self.ts["gap"]
-        else:
-            self._tile_frame(p, x, y, w, "GPU")
-            text(p, "NVIDIA não detectada", x + self.ts["pad"], y + self.ts["value_y"] + 3, 12, DIM)
-            y += self.ts["h"] + self.ts["gap"]
+            return self._pct_tile(p, x, y, w, "GPU", g["util"], vram, h["gpu"], C_GPU)
+        self._tile_frame(p, x, y, w, "GPU")
+        text(p, "NVIDIA não detectada", x + self.ts["pad"], y + self.ts["value_y"] + 3, 12, DIM)
+        return y + self.ts["h"]
 
-        y = self._pct_tile(p, x, y, w, "MEMÓRIA", cur["ram"],
-                           f"{gb(cur['ram_used'])}/{gb(cur['ram_total'])} GB", h["ram"], C_RAM) + self.ts["gap"]
+    def _tile_ram(self, p, x, y, w):
+        cur, h = self.c.cur, self.c.h
+        return self._pct_tile(p, x, y, w, "MEMÓRIA", cur["ram"],
+                              f"{gb(cur['ram_used'])}/{gb(cur['ram_total'])} GB", h["ram"], C_RAM)
 
-        y = self._rate_tile(p, x, y, w, "REDE", "",
-                            "↓ " + fmt_bytes(cur["rx"], True), "↑ " + fmt_bytes(cur["tx"], True),
-                            h["rx"], h["tx"], 50_000) + self.ts["gap"]
+    def _tile_net(self, p, x, y, w):
+        cur, h = self.c.cur, self.c.h
+        return self._rate_tile(p, x, y, w, "REDE", "",
+                               "↓ " + fmt_bytes(cur["rx"], True), "↑ " + fmt_bytes(cur["tx"], True),
+                               h["rx"], h["tx"], 50_000)
 
+    def _tile_disk(self, p, x, y, w):
+        cur, h = self.c.cur, self.c.h
         usage = " · ".join(f"{_mount_label(d['mount'])} {d['percent']:.0f}%" for d in cur["disks"])
         return self._rate_tile(p, x, y, w, "DISCO", usage,
                                "L " + fmt_bytes(cur["rd"], True), "E " + fmt_bytes(cur["wr"], True),
                                h["rd"], h["wr"], 1_000_000)
+
+    def _tile_claude(self, p, x, y, w):
+        return self._claude_tile(p, x, y, w)
+
+    def _claude_tile(self, p, x, y, w):
+        """Uso do plano do Claude Code: duas linhas (5 h e semanal) com % e horário de reinício."""
+        t, st, adv = self.ts, self.claude, self.advanced
+        now = time.time()
+        acct, sl = st.get("account"), st.get("statusline")
+        wins = (("Sessão 5h" if adv else "Sessão", st.get("five_hour"), False),
+                ("Semanal", st.get("seven_day"), True))
+        has = bool(acct) and any(wd for _, wd, _ in wins)
+        th = t["h"] if adv else CLAUDE_SHORT_H
+        self._tile_frame(p, x, y, w, "CLAUDE", _ago(st.get("updated"), now) if has else "", h=th)
+        tx, tw = x + t["pad"], w - 2 * t["pad"]
+        # Uma linha por janela: nome | % colorida | reinício à direita (igual nos dois modos)
+        # número grande + "%" menor (como nos outros cards); textos menores alinhados pela linha de base
+        col, lsize, size, usize, rsize, rows = ((74, 14, 18, 11, 13, (23, 42)) if adv
+                                                else (47, 11, 16.5, 10, 11.5, (19, 38)))
+        base = lambda s2: (size - s2) * 0.78  # noqa: E731
+        if has:
+            for (label, wd, weekly), ry in zip(wins, rows):
+                text(p, label, tx, y + ry + base(lsize), lsize, MUTED, 500)
+                if not wd:
+                    text(p, "—", tx + col, y + ry, size, DIM, 600)
+                    continue
+                pct = 0.0 if wd["expired"] else wd["pct"]
+                vc = load_color(pct)
+                nw = text(p, f"{pct:.0f}", tx + col, y + ry, size, vc, 700)
+                uw = text(p, "%", tx + col + nw + 1, y + ry + base(usize), usize, vc, 600)
+                when = "reiniciou" if wd["expired"] else _reset_label(wd["resets_at"], weekly, adv)
+                rs, room = rsize, tw - (col + nw + 1 + uw + 6)
+                while rs > 9 and _text_w(when, rs, 500) > room:  # só aperta quando não cabe (ex.: 100%)
+                    rs -= 0.5
+                text(p, when, tx, y + ry + base(rs), rs, MUTED, 500, align="r", width=tw)
+            return y + th
+
+        action = None
+        if not acct:
+            lines = ("sem login", "no Claude Code")
+        elif sl == "off":
+            lines, action = ("mostrar uso do plano", "clique para ativar"), "claude_enable"
+        elif sl == "other":
+            lines = ("statusLine já usada", "por outro script")
+        elif sl == "error":
+            lines = ("settings.json do", "Claude é inválido")
+        else:
+            lines = ("aguardando a 1ª", "resposta do Claude")
+        hov = action and self.hover == action
+        rows, size = (t["rate_y"], t["rate"]) if adv else ((21, 38), 11.5)
+        for s, ry, c in zip(lines, rows, (TEXT if hov else MUTED, C_CLAUDE if action else DIM)):
+            text(p, s, tx, y + ry, size, c, 500, width=tw)
+        if action:
+            self.hits.append((x, y, w, th, action))
+        return y + th
 
     def _section(self, p, x, y, title):
         text(p, title, x + 2, y, 9.5, DIM, 600, spacing=1)
@@ -713,6 +869,33 @@ class MonitorWindow(QWidget):
             cy += 41
         self._kv(p, x, cy, w, "Rede desde o boot",
                  f"↓ {fmt_bytes(cur['rx_total'])}  ↑ {fmt_bytes(cur['tx_total'])}")
+        y += ph
+        if self._claude_installed():
+            y = self._claude_details(p, x, y + GAP, w)
+        return y
+
+    def _claude_details(self, p, x, y, w):
+        st = self.claude
+        acct = st.get("account") or {}
+        y = self._section(p, x, y, "CLAUDE CODE")
+        ph = 12 + 21 * 3 - 2
+        panel(p, x, y, w, ph, 11)
+        cy = self._kv(p, x, y + 8, w, "Conta", acct.get("email") or "sem login", TEXT if acct else DIM)
+        cy = self._kv(p, x, cy, w, "Plano", acct.get("plan") or acct.get("org") or "—")
+        sl = st.get("statusline")
+        text(p, "Leitura do uso", x + 10, cy, 12, MUTED)
+        if sl == "on":
+            act, label, state = "claude_disable", "desativar", "ativa · "
+        elif sl == "off":
+            act, label, state = "claude_enable", "ativar", "desligada · "
+        else:
+            act, label, state = None, "", {"other": "statusLine de outro script", "error": "settings.json inválido"}.get(sl, "—")
+        lw = 0
+        if act:
+            lw = text(p, label, x + 10, cy, 12, TEXT if self.hover == act else C_CLAUDE, 500,
+                      align="r", width=w - 20)
+            self.hits.append((x + w - 10 - lw - 4, cy - 3, lw + 8, 20, act))
+        text(p, state, x + 10, cy, 12, MUTED, 500, align="r", width=w - 20 - lw)
         return y + ph
 
     def _shortcut_cell(self, p, x, y, w, h):
@@ -752,19 +935,7 @@ class MonitorWindow(QWidget):
         for bx, bw, action in ((ax, aw, "autostart"), (qx, qw, "quit")):
             panel(p, bx, y, bw, h, 8, (1, 1, 1, 0.07 if self.hover == action else 0.035))
             self.hits.append((bx, y, bw, h, action))
-        # caixinha
-        bx, by = ax + 10, y + 7
-        if self.autostart_on:
-            fill_rr(p, bx, by, 12, 12, 3, C_GPU)
-            pen = QPen(qc(BG), 1.8)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            p.setPen(pen)
-            p.drawPolyline([QPointF(bx + 3, by + 6.3), QPointF(bx + 5.3, by + 8.6), QPointF(bx + 9, by + 3.8)])
-        else:
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(qc(MUTED, 0.9), 1.3))
-            p.drawPath(rpath(bx + 0.5, by + 0.5, 11, 11, 3))
+        _checkbox(p, ax + 10, y + 7, self.autostart_on)
         text(p, "Iniciar com o sistema", ax + 30, y + 5.5, 11.5,
              TEXT if self.hover == "autostart" else MUTED, 500)
         text(p, "Sair", qx, y + 5.5, 11.5, HOT if self.hover == "quit" else MUTED, 500,
@@ -784,6 +955,49 @@ class MonitorWindow(QWidget):
 
 SHORTCUT_LABEL = "Atalho de mostrar/esconder"
 SHORTCUT_LABEL_SHORT = "Atalho"
+
+
+def _checkbox(p, bx, by, on, size=12):
+    """Caixinha quadrada (marcada: verde com ✓), igual à do "Iniciar com o sistema"."""
+    k = size / 12
+    if on:
+        fill_rr(p, bx, by, size, size, 3 * k, C_GPU)
+        pen = QPen(qc(BG), 1.8 * k)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawPolyline([QPointF(bx + 3 * k, by + 6.3 * k), QPointF(bx + 5.3 * k, by + 8.6 * k),
+                        QPointF(bx + 9 * k, by + 3.8 * k)])
+    else:
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(qc(MUTED, 0.9), 1.3 * k))
+        p.drawPath(rpath(bx + 0.5, by + 0.5, size - 1, size - 1, 3 * k))
+
+
+WEEKDAYS = ("seg", "ter", "qua", "qui", "sex", "sáb", "dom")
+
+
+def _ago(ts, now):
+    """'agora', 'há 5 min', 'há 2 h', 'há 3 d'."""
+    if not ts:
+        return ""
+    s = max(now - ts, 0)
+    if s < 60:
+        return "agora"
+    if s < 3600:
+        return f"há {int(s // 60)} min"
+    if s < 86400:
+        return f"há {int(s // 3600)} h"
+    return f"há {int(s // 86400)} d"
+
+
+def _reset_label(ts, weekly, long):
+    """Horário de reinício: 5 h -> '14:30'; semanal -> 'sex 10h' (curto) ou 'sex 10:00' (avançado)."""
+    tm = time.localtime(ts)
+    if not weekly:
+        return time.strftime("%H:%M", tm)
+    day = WEEKDAYS[tm.tm_wday]
+    return f"{day} {tm.tm_hour:02d}:{tm.tm_min:02d}" if long else f"{day} {tm.tm_hour}h"
 
 
 def _text_w(s, size, weight):

@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
@@ -9,12 +10,13 @@ from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath,
 from PySide6.QtNetwork import QHostAddress, QTcpServer
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from . import ipc, shortcut
+from . import claude_usage, ipc, shortcut
 from .log import log
 from .metrics import Collector
 from .ui import MonitorWindow
 
 IS_WIN = sys.platform == "win32"
+CLAUDE_EVERY = 5  # segundos entre leituras do uso do Claude Code (arquivos locais, custo zero)
 WIN_MENU_FONT_PT = 12  # menu da bandeja no Windows (a fonte padrão fica pequena com QT_FONT_DPI=96)
 
 
@@ -56,6 +58,16 @@ class Controller(QObject):
         self.win.setWindowIcon(app.windowIcon())
         self.win.quit_requested.connect(app.quit)
         self.win.refresh_requested.connect(lambda: self._request(force=True))
+        self.win.claude_toggle_requested.connect(self._claude_toggle)
+
+        # Uso do plano do Claude Code: lido na mesma thread da coleta, a cada CLAUDE_EVERY segundos
+        self.claude = claude_usage.ClaudeUsage()
+        self._claude_at = 0.0
+        if claude_usage.statusline_state() == "on":
+            try:
+                claude_usage.install_script()  # mantém o script em dia com a versão do app
+            except OSError as e:
+                log(f"claude: não deu para atualizar o script: {e!r}")
 
         # A coleta (psutil, NVML, disco) roda numa thread própria para nunca travar a janela
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sysmon-coleta")
@@ -125,6 +137,21 @@ class Controller(QObject):
         self.hotkey.failed.connect(self._hotkey_problem)
         self.hotkey.start()
 
+    # ----------------------------------------------------------- Claude Code
+    def _claude_toggle(self, on):
+        """Liga/desliga o statusLine do Claude Code (só por clique explícito do usuário)."""
+        try:
+            state = claude_usage.enable() if on else claude_usage.disable()
+        except OSError as e:
+            log(f"claude: falha ao {'ativar' if on else 'desativar'}: {e!r}")
+            state = "error"
+        log(f"claude: statusLine -> {state}")
+        if state == "other" and self.tray:
+            self.tray.showMessage("Monitor do Sistema",
+                                  "O Claude Code já tem outra statusLine configurada; não foi alterada.",
+                                  QSystemTrayIcon.MessageIcon.Information, 8000)
+        self._request(force=True)
+
     def _hotkey_problem(self, text):
         log(text)
         self.win.set_shortcut([])  # não está ativo: o card não deve mostrar um atalho que não funciona
@@ -167,15 +194,21 @@ class Controller(QObject):
             return
         with_procs = self.win.advanced and self.win.isVisible()
         force, self._force_next = force or self._force_next, False
+        now = time.monotonic()
+        with_claude = force or now - self._claude_at >= CLAUDE_EVERY
+        if with_claude:
+            self._claude_at = now
         self._busy = True
-        self._pool.submit(self._work, with_procs, force)
+        self._pool.submit(self._work, with_procs, force, with_claude)
 
-    def _work(self, with_procs, force):  # roda na thread de coleta
+    def _work(self, with_procs, force, with_claude):  # roda na thread de coleta
         try:
             snap = self.collector.collect(with_procs, force)
         except Exception as e:  # noqa: BLE001 - uma coleta ruim não pode derrubar o ciclo
             log(f"coleta falhou: {e!r}")
             snap = None
+        if snap is not None and with_claude:
+            snap["claude"] = self.claude.read()  # já trata os próprios erros
         try:
             self._sampled.emit(snap)
         except RuntimeError:  # o aplicativo já está encerrando
@@ -185,6 +218,8 @@ class Controller(QObject):
         self._busy = False
         if snap is not None:
             self.collector.apply(snap)
+            if "claude" in snap:
+                self.win.set_claude(snap["claude"])
             self.win.tick()
         if self._force_next:
             self._request()

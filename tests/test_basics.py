@@ -162,3 +162,128 @@ def test_render_shows_shortcut_only_in_advanced():
     w.set_shortcut(["Ctrl", "Page Up"])  # com ou sem atalho, a altura é a mesma
     assert w._measure()[1] == base > short_h
     assert app is not None
+
+
+# ------------------------------------------------------------------ uso do Claude Code
+@pytest.fixture
+def claude_env(tmp_path, monkeypatch):
+    """Pastas falsas: config do sysmon e do Claude Code em tmp_path (nunca a do usuário)."""
+    from sysmon import claude_usage, paths
+    cdir = tmp_path / "claude"
+    cdir.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cdir))
+    monkeypatch.setattr(paths, "config_file", lambda: str(tmp_path / "sysmon" / "config.json"))
+    return claude_usage, cdir
+
+
+def _login(cdir, uuid, email="a@b.c"):
+    import json
+    (cdir / ".claude.json").write_text(json.dumps({
+        "projects": {}, "oauthAccount": {"ccOnboardingFlags": {"x": 1}, "accountUuid": uuid, "emailAddress": email,
+                                         "organizationType": "claude_pro"},
+        "cachedArtifactRoster": {"accountUuid": "OUTRA"}}), encoding="utf-8")
+
+
+def _run_script(cu, payload):
+    import json
+    import subprocess
+    path = cu.install_script()
+    cmd = (["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path]
+           if cu.IS_WIN else [sys.executable, path])
+    r = subprocess.run(cmd, input=json.dumps(payload), capture_output=True, text=True, timeout=30)
+    return r.stdout
+
+
+def _payload(sid, p5, r5, p7=10, r7=2_000_000_000):
+    return {"session_id": sid, "rate_limits": {"five_hour": {"used_percentage": p5, "resets_at": r5},
+                                               "seven_day": {"used_percentage": p7, "resets_at": r7}}}
+
+
+def test_merge_windows_prefers_newest_window_then_highest():
+    from sysmon.claude_usage import merge_windows
+    now = 1_000_000
+    e = [{"five_hour": {"used_percentage": 50, "resets_at": now - 10}, "written_at": 1},  # janela velha
+         {"five_hour": {"used_percentage": 12, "resets_at": now + 18000}, "written_at": 5},  # terminal parado
+         {"five_hour": {"used_percentage": 30, "resets_at": now + 18010}, "written_at": 3}]  # o atual
+    out = merge_windows(e, now)
+    assert out["five_hour"]["pct"] == 30 and not out["five_hour"]["expired"]
+    assert out["seven_day"] is None
+    assert merge_windows(e[:1], now)["five_hour"]["expired"]
+
+
+def test_enable_preserves_settings_and_respects_other_statusline(claude_env):
+    import json
+    cu, cdir = claude_env
+    (cdir / "settings.json").write_text('{"model": "opus", "theme": "dark"}', encoding="utf-8")
+    assert cu.statusline_state() == "off"
+    assert cu.enable() == "on"
+    data = json.loads((cdir / "settings.json").read_text(encoding="utf-8"))
+    assert data["model"] == "opus" and cu.is_ours(data["statusLine"])
+    assert (cdir / "settings.json.antes-do-sysmon").exists()
+    assert cu.disable() == "off"
+    assert json.loads((cdir / "settings.json").read_text(encoding="utf-8")) == {"model": "opus", "theme": "dark"}
+    other = {"statusLine": {"type": "command", "command": "meu-script"}}
+    (cdir / "settings.json").write_text(json.dumps(other), encoding="utf-8")
+    assert cu.enable() == "other" and cu.disable() == "other"
+    assert json.loads((cdir / "settings.json").read_text(encoding="utf-8")) == other
+    (cdir / "settings.json").write_text("{quebrado", encoding="utf-8")
+    assert cu.enable() == "error"
+
+
+@pytest.mark.parametrize("win_script", [True, False], ids=["powershell", "python"])
+def test_statusline_script_and_reader_follow_account(claude_env, monkeypatch, win_script):
+    """Roda o script de verdade: o do Windows (PowerShell) e o do Linux (Python, roda em qualquer SO)."""
+    cu, cdir = claude_env
+    if win_script and sys.platform != "win32":
+        pytest.skip("PowerShell só no Windows")
+    monkeypatch.setattr(cu, "IS_WIN", win_script)
+    monkeypatch.setattr(cu, "SCRIPT_NAME", cu.SCRIPT_BASE + (".ps1" if win_script else ".py"))
+    _login(cdir, "conta-A")
+    out = _run_script(cu, _payload("s1", 23.5, 2_000_000_000))
+    assert "5h 24%" in out or "5h 23%" in out
+    assert _run_script(cu, {"session_id": "s2"}) == ""  # sem rate_limits: não grava nada
+
+    reader = cu.ClaudeUsage()
+    st = reader.read()
+    assert st["account"]["uuid"] == "conta-A" and st["account"]["plan"] == "Pro"
+    assert st["five_hour"]["pct"] == 23.5 and st["seven_day"]["pct"] == 10
+
+    # Troca de conta: o terminal velho repete o mesmo número (ex.: mudou o modo de permissão).
+    # Não pode virar dado da conta B.
+    _login(cdir, "conta-B", "b@b.c")
+    _run_script(cu, _payload("s1", 23.5, 2_000_000_000))
+    st = reader.read()
+    assert st["account"]["uuid"] == "conta-B" and st["five_hour"] is None and st["seven_day"] is None
+
+    # Resposta nova (número novo) já sob a conta B: vale para B
+    _run_script(cu, _payload("s3", 5, 2_000_000_000 + 9 * 3600))
+    st = reader.read()
+    assert st["five_hour"]["pct"] == 5
+
+    # Logout
+    import json
+    (cdir / ".claude.json").write_text(json.dumps({"oauthAccount": None}), encoding="utf-8")
+    assert reader.read()["account"] is None
+
+
+def test_short_mode_shows_only_checked_tiles():
+    from PySide6.QtWidgets import QApplication
+    from sysmon.metrics import Collector
+    from sysmon.ui import DEFAULT_SHORT, MonitorWindow
+    app = QApplication.instance() or QApplication([])
+    c = Collector()
+    c.sample()
+    w = MonitorWindow(c)
+    w.cfg.pop("short_tiles", None)
+    w.short_tiles = set(DEFAULT_SHORT)
+    w.advanced = False
+    full = w._measure()[1]
+    w.toggle_short_tile("net")
+    assert "net" not in w.short_tiles and w._measure()[1] < full
+    assert w.cfg["short_tiles"] == ["cpu", "gpu", "ram", "disk"]
+    for k in ("cpu", "gpu", "ram", "disk"):
+        w.toggle_short_tile(k)
+    assert w.short_tiles == {"disk"}  # o último não sai
+    w.advanced = True
+    assert w._measure()[1] > full  # no avançado aparecem todos
+    assert app is not None
